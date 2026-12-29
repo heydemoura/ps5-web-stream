@@ -38,6 +38,7 @@ static int g_have_keyframe_clock;
 #define KEYFRAME_INTERVAL_US UINT64_C(2000000)
 #define VIDEO_RESOURCE 0xb4
 #define VIDEO_RESOURCE_4K 0xb6
+#define AVCAP_LAYOUT_SHIFT 8
 
 static void resource_callback(int id, int event, void *info) {
   if (id != atomic_load(&g_ra_resource) || event != 1 || !info) return;
@@ -173,7 +174,7 @@ static void set32(uint8_t *p, size_t off, uint32_t value) {
 /* Full versioned record from RemoteplayDaemon 0x57770. These sizes are
  * mandatory. Output mode is queried after Initialize. The source resource
  * must be RUNNING before OpenVideo; see docs/AVCAP2.md for runtime evidence. */
-static void video_params(uint8_t p[0x2e0], const avcap_config *cfg, int mode,
+static void video_params(uint8_t p[0x2e8], const avcap_config *cfg, int mode,
                          unsigned resolution, int resource) {
   static const unsigned sizes[][2] = {
     {0,0x2e0},{8,0x28},{0x30,0x58},{0x38,0x18},{0x50,0x10},
@@ -181,9 +182,14 @@ static void video_params(uint8_t p[0x2e0], const avcap_config *cfg, int mode,
     {0x100,0x20},{0x120,0x18},{0x188,0x10},{0x198,0x50},
     {0x1e8,0xf8},{0x1f0,0x28},{0x218,0x88},{0x2a8,0x10},{0x2b8,0x10}
   };
-  memset(p, 0, 0x2e0);
-  for (size_t i=0; i<sizeof(sizes)/sizeof(sizes[0]); ++i)
-    set32(p, sizes[i][0], sizes[i][1]);
+  memset(p, 0, 0x2e8);
+  for (size_t i=0; i<sizeof(sizes)/sizeof(sizes[0]); ++i) {
+    size_t at = sizes[i][0];
+    size_t dst = at >= 0x198 ? at + AVCAP_LAYOUT_SHIFT : at;
+    uint32_t size = sizes[i][1];
+    if (at == 0 || at == 0xb8) size += AVCAP_LAYOUT_SHIFT;
+    set32(p, dst, size);
+  }
   set32(p, 0x14, 2); /* Remote Play source */
   set32(p, 0x18, resolution);
   set32(p, 0x1c, cfg->fps == 60);
@@ -191,6 +197,7 @@ static void video_params(uint8_t p[0x2e0], const avcap_config *cfg, int mode,
   set32(p, 0x28, (uint32_t)resource); /* active ResourceArbitrator ID */
   set32(p, 0x40, 1); set32(p, 0x44, 245760u/(unsigned)cfg->fps/60u);
   set32(p, 0x48, 1); set32(p, 0x4c, 1400*8);
+  set32(p, 0x94, 600); /* periodic IDR interval */
   /* The reference-picture budget participates in native AVC level selection.
    * Nine 4K pictures would force level 6.0; four fit level 5.1/5.2 at 30/60 Hz. */
   set32(p, 0x58, 1); set32(p, 0x5c, cfg->height >= 2160 ? 4 : 9); set32(p, 0x68, 1);
@@ -200,11 +207,13 @@ static void video_params(uint8_t p[0x2e0], const avcap_config *cfg, int mode,
   set32(p, 0xd0, frame_bits); set32(p, 0xd4, 35);
   set32(p, 0xd8, 0x33);
   set32(p, 0x108, 1); set32(p, 0x10c, frame_bits/8); set32(p, 0x128, 1); set32(p, 0x12c, 25);
-  memset(p+0x220, 0xff, 0x80);
-  set32(p, 0x2a0, (uint32_t)mode);
-  set32(p, 0x2a4, (mode&1) ? 5 : (mode&2) ? 7 : 2);
-  set32(p, 0x2b0, 1); p[0x2b4] = 1; p[0x2b5] = 1;
-  p[0x2c0] = 1; set32(p, 0x2c4, 110);
+  memset(p+0x220+AVCAP_LAYOUT_SHIFT, 0xff, 0x80);
+  set32(p, 0x2a0+AVCAP_LAYOUT_SHIFT, (uint32_t)mode);
+  set32(p, 0x2a4+AVCAP_LAYOUT_SHIFT, 2);
+  set32(p, 0x2b0+AVCAP_LAYOUT_SHIFT, 1);
+  p[0x2b4+AVCAP_LAYOUT_SHIFT] = 1; p[0x2b5+AVCAP_LAYOUT_SHIFT] = 1;
+  p[0x2c0+AVCAP_LAYOUT_SHIFT] = 1;
+  set32(p, 0x2c4+AVCAP_LAYOUT_SHIFT, 110);
 }
 
 int avcap_open(const avcap_config *cfg) {
@@ -229,7 +238,7 @@ int avcap_open(const avcap_config *cfg) {
   int resource = resolution >= 5 ? VIDEO_RESOURCE_4K : VIDEO_RESOURCE;
   r = resource_acquire(resource);
   if (r < 0) return g_err = r;
-  uint8_t params[0x2e0];
+  uint8_t params[0x2e8];
   video_params(params, cfg, mode, resolution, resource);
   void *handle = NULL;
   r = p_OpenVideo(&handle, params, 0);
